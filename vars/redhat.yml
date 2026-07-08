@@ -1,0 +1,33 @@
+---
+# RedHat family (Rocky Linux, CentOS, RHEL) specific variables
+
+package_manager: dnf
+pkg_mgr_update_cache: dnf makecache
+
+# RedHat repositories configuration
+redhat_repositories:
+  - name: baseos
+    description: "BaseOS Repository"
+  - name: appstream
+    description: "AppStream Repository"
+  - name: extras
+    description: "Extras Repository"
+  - name: crb
+    description: "CRB (CodeReady Builder) Repository"
+    when_version: ">=9"
+
+# RedHat specific package manager options
+redhat_dnf_options:
+  skip_broken: yes
+  best: yes
+
+# Service restart configuration for RedHat
+redhat_services:
+  - nginx
+  - httpd
+  - mysql
+  - mariadb
+  - postgresql
+  - redis
+  - elasticsearch
+  - rabbitmq-server

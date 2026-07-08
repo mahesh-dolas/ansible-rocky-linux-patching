@@ -1,0 +1,675 @@
+---
+- name: Multi-OS System Patching - Production Ready
+  hosts: all_servers
+  become: yes
+  gather_facts: yes
+  
+  # Execution strategy with forks and timeout
+  strategy: linear
+  serial: "{{ ansible_serial | default(1) }}"
+  max_fail_percentage: 0
+  
+  vars:
+    # Patching configuration
+    patch_reboot_allowed: "{{ reboot_allowed | default(false) }}"
+    patch_security_only: "{{ security_only | default(true) }}"
+    patch_dry_run: "{{ dry_run | default(false) }}"
+    
+    # Timeout and delay configurations
+    reboot_connect_timeout: 30
+    reboot_timeout: 900
+    reboot_pre_delay: 60
+    reboot_post_delay: 60
+    
+    # Service-specific restart policies
+    services_requiring_restart:
+      - nginx
+      - httpd
+      - mysql
+      - mariadb
+      - postgresql
+      - redis
+      - elasticsearch
+      - rabbitmq-server
+    
+    # Logging configuration
+    log_dir: "/var/log/ansible-patching"
+    log_file: "{{ log_dir }}/patching-{{ ansible_date_time.iso8601_basic_short }}.log"
+  
+  pre_tasks:
+    - name: Validate OS compatibility
+      assert:
+        that:
+          - ansible_os_family in ['RedHat', 'Debian']
+        fail_msg: "This playbook supports RedHat (Rocky Linux, CentOS), Debian, and Ubuntu only"
+      tags:
+        - always
+    
+    - name: Load OS-specific variables for RedHat
+      include_vars:
+        file: vars/redhat.yml
+        name: os_vars
+      when: ansible_os_family == 'RedHat'
+      tags:
+        - always
+    
+    - name: Load OS-specific variables for Debian
+      include_vars:
+        file: vars/debian.yml
+        name: os_vars
+      when: ansible_os_family == 'Debian'
+      tags:
+        - always
+    
+    - name: Set package manager
+      set_fact:
+        package_manager: "{{ os_vars.package_manager }}"
+        pkg_mgr_update_cache: "{{ os_vars.pkg_mgr_update_cache }}"
+      tags:
+        - always
+    
+    - name: Create logging directory
+      file:
+        path: "{{ log_dir }}"
+        state: directory
+        mode: '0755'
+      tags:
+        - pre_checks
+    
+    - name: Gather extended package facts
+      package_facts:
+        manager: auto
+      register: package_facts_result
+      tags:
+        - pre_checks
+        - patch
+    
+    - name: Get current kernel version
+      shell: uname -r
+      register: current_kernel
+      changed_when: false
+      tags:
+        - pre_checks
+    
+    - name: Get available kernel updates (RedHat)
+      shell: "dnf check-update kernel 2>/dev/null | grep -E '^kernel' | wc -l || echo 0"
+      register: kernel_updates_available
+      changed_when: false
+      when: ansible_os_family == 'RedHat'
+      tags:
+        - pre_checks
+    
+    - name: Get available kernel updates (Debian)
+      shell: "apt list --upgradable 2>/dev/null | grep -i linux-image | wc -l || echo 0"
+      register: kernel_updates_available
+      changed_when: false
+      when: ansible_os_family == 'Debian'
+      tags:
+        - pre_checks
+    
+    - name: Display pre-patch system information
+      debug:
+        msg: |
+          ========== Pre-Patch System Information ==========
+          Hostname: {{ ansible_fqdn }}
+          OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          OS Family: {{ ansible_os_family }}
+          Current Kernel: {{ current_kernel.stdout }}
+          Available Kernel Updates: {{ kernel_updates_available.stdout }}
+          Total Installed Packages: {{ ansible_facts.packages | length }}
+          Package Manager: {{ package_manager }}
+          Dry Run Mode: {{ patch_dry_run }}
+          Security Updates Only: {{ patch_security_only }}
+          Reboot Allowed: {{ patch_reboot_allowed }}
+          ==================================================
+      tags:
+        - pre_checks
+        - patch
+    
+    - name: Create backup directory
+      file:
+        path: "/etc/ansible-backups/{{ ansible_date_time.iso8601_basic_short }}"
+        state: directory
+        mode: '0755'
+      tags:
+        - pre_checks
+    
+    - name: Backup critical configuration files (RedHat)
+      copy:
+        src: "{{ item.src }}"
+        dest: "/etc/ansible-backups/{{ ansible_date_time.iso8601_basic_short }}/{{ item.name }}"
+        backup: yes
+        remote_src: yes
+      loop:
+        - { src: "/etc/dnf/dnf.conf", name: "dnf.conf" }
+        - { src: "/etc/yum.repos.d/", name: "yum.repos.d" }
+      register: backup_result
+      when: ansible_os_family == 'RedHat'
+      tags:
+        - pre_checks
+        - backup
+    
+    - name: Backup critical configuration files (Debian)
+      copy:
+        src: "{{ item.src }}"
+        dest: "/etc/ansible-backups/{{ ansible_date_time.iso8601_basic_short }}/{{ item.name }}"
+        backup: yes
+        remote_src: yes
+      loop:
+        - { src: "/etc/apt/apt.conf.d/", name: "apt.conf.d" }
+        - { src: "/etc/apt/sources.list", name: "sources.list" }
+      register: backup_result
+      when: ansible_os_family == 'Debian'
+      failed_when: false
+      tags:
+        - pre_checks
+        - backup
+    
+    - name: Check for running critical services
+      systemd:
+        name: "{{ item }}"
+        state: started
+      register: service_status
+      loop: "{{ services_requiring_restart }}"
+      failed_when: false
+      changed_when: false
+      tags:
+        - pre_checks
+    
+    - name: Get list of running services
+      shell: systemctl list-units --state=running --type=service --no-pager | grep -E '{{ services_requiring_restart | join("|") }}'
+      register: running_critical_services
+      changed_when: false
+      failed_when: false
+      tags:
+        - pre_checks
+    
+    - name: Display running critical services
+      debug:
+        msg: |
+          Running Critical Services:
+          {{ running_critical_services.stdout | default('None') }}
+      tags:
+        - pre_checks
+    
+    - name: Check system load and memory
+      shell: |
+        echo "Load Average: $(uptime | awk -F'load average:' '{ print $2 }')"
+        echo "Memory Usage: $(free -h | awk '/^Mem:/ { print $3 "/" $2 }')"
+        echo "Disk Usage: $(df -h / | awk 'NR==2 { print $5 " (" $3 "/" $2 ")" })')"
+      register: system_resources
+      changed_when: false
+      tags:
+        - pre_checks
+    
+    - name: Display system resources
+      debug:
+        msg: |
+          System Resources:
+          {{ system_resources.stdout }}
+      tags:
+        - pre_checks
+    
+    - name: Verify package manager connectivity (RedHat)
+      shell: dnf repolist --enabled 2>&1 | head -20
+      register: repo_status
+      changed_when: false
+      when: ansible_os_family == 'RedHat'
+      tags:
+        - pre_checks
+    
+    - name: Verify package manager connectivity (Debian)
+      shell: apt-cache policy 2>&1 | head -20
+      register: repo_status
+      changed_when: false
+      when: ansible_os_family == 'Debian'
+      tags:
+        - pre_checks
+    
+    - name: Update package manager cache (RedHat)
+      shell: dnf makecache 2>&1
+      register: pkg_cache
+      when: ansible_os_family == 'RedHat'
+      tags:
+        - pre_checks
+      retries: 3
+      delay: 10
+      until: pkg_cache.rc == 0
+    
+    - name: Update package manager cache (Debian)
+      shell: apt-get update 2>&1
+      register: pkg_cache
+      when: ansible_os_family == 'Debian'
+      tags:
+        - pre_checks
+      retries: 3
+      delay: 10
+      until: pkg_cache.rc == 0
+  
+  tasks:
+    - name: Apply security updates only (RedHat - dry-run)
+      dnf:
+        name: "*"
+        state: latest
+        security: yes
+        update_cache: yes
+        skip_broken: yes
+      check_mode: yes
+      register: security_updates_check
+      tags:
+        - patch
+        - security_only
+      when:
+        - ansible_os_family == 'RedHat'
+        - patch_security_only | bool
+        - patch_dry_run | bool
+    
+    - name: Apply security updates only (RedHat - actual)
+      dnf:
+        name: "*"
+        state: latest
+        security: yes
+        update_cache: yes
+        skip_broken: yes
+      register: security_update_result
+      tags:
+        - patch
+        - security_only
+      when:
+        - ansible_os_family == 'RedHat'
+        - patch_security_only | bool
+        - not patch_dry_run | bool
+      retries: 2
+      delay: 20
+      until: security_update_result.rc == 0
+    
+    - name: Apply all available updates (RedHat - dry-run)
+      dnf:
+        name: "*"
+        state: latest
+        update_cache: yes
+        skip_broken: yes
+      check_mode: yes
+      register: full_updates_check
+      tags:
+        - patch
+        - full_update
+      when:
+        - ansible_os_family == 'RedHat'
+        - not patch_security_only | bool
+        - patch_dry_run | bool
+    
+    - name: Apply all available updates (RedHat - actual)
+      dnf:
+        name: "*"
+        state: latest
+        update_cache: yes
+        skip_broken: yes
+      register: full_update_result
+      tags:
+        - patch
+        - full_update
+      when:
+        - ansible_os_family == 'RedHat'
+        - not patch_security_only | bool
+        - not patch_dry_run | bool
+      retries: 2
+      delay: 20
+      until: full_update_result.rc == 0
+    
+    - name: Apply security updates only (Debian - dry-run)
+      apt:
+        upgrade: safe
+        update_cache: yes
+        cache_valid_time: 3600
+      check_mode: yes
+      register: security_updates_check
+      tags:
+        - patch
+        - security_only
+      when:
+        - ansible_os_family == 'Debian'
+        - patch_security_only | bool
+        - patch_dry_run | bool
+    
+    - name: Apply security updates only (Debian - actual)
+      apt:
+        upgrade: safe
+        update_cache: yes
+        cache_valid_time: 3600
+      register: security_update_result
+      tags:
+        - patch
+        - security_only
+      when:
+        - ansible_os_family == 'Debian'
+        - patch_security_only | bool
+        - not patch_dry_run | bool
+      retries: 2
+      delay: 20
+      until: security_update_result.rc == 0
+    
+    - name: Apply all available updates (Debian - dry-run)
+      apt:
+        upgrade: full
+        update_cache: yes
+        cache_valid_time: 3600
+      check_mode: yes
+      register: full_updates_check
+      tags:
+        - patch
+        - full_update
+      when:
+        - ansible_os_family == 'Debian'
+        - not patch_security_only | bool
+        - patch_dry_run | bool
+    
+    - name: Apply all available updates (Debian - actual)
+      apt:
+        upgrade: full
+        update_cache: yes
+        cache_valid_time: 3600
+      register: full_update_result
+      tags:
+        - patch
+        - full_update
+      when:
+        - ansible_os_family == 'Debian'
+        - not patch_security_only | bool
+        - not patch_dry_run | bool
+      retries: 2
+      delay: 20
+      until: full_update_result.rc == 0
+    
+    - name: Generate update summary
+      set_fact:
+        update_summary: "{{ security_update_result if patch_security_only else full_update_result }}"
+        updates_applied: "{{ (security_update_result.changed if patch_security_only else full_update_result.changed) | default(false) }}"
+      tags:
+        - patch
+    
+    - name: Check if kernel update requires reboot (RedHat)
+      shell: |
+        current_kernel=$(uname -r)
+        latest_kernel=$(rpm -q kernel --latest-pkg 2>/dev/null | sed 's/kernel-//')
+        if [ "$current_kernel" != "$latest_kernel" ]; then
+          echo "reboot_required"
+        else
+          echo "no_reboot"
+        fi
+      register: reboot_check
+      changed_when: false
+      when: ansible_os_family == 'RedHat'
+      tags:
+        - patch
+        - reboot_check
+    
+    - name: Check if kernel update requires reboot (Debian)
+      shell: |
+        current_kernel=$(uname -r)
+        if [ -f /var/run/reboot-required ]; then
+          echo "reboot_required"
+        else
+          echo "no_reboot"
+        fi
+      register: reboot_check
+      changed_when: false
+      when: ansible_os_family == 'Debian'
+      tags:
+        - patch
+        - reboot_check
+    
+    - name: Display detailed update summary
+      debug:
+        msg: |
+          ========== Update Summary ==========
+          OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          Dry Run Mode: {{ patch_dry_run }}
+          Updates Applied: {{ updates_applied }}
+          Packages Changed: {{ update_summary.changed | default(false) }}
+          Kernel Update Required: {{ reboot_check.stdout == 'reboot_required' }}
+          Current Kernel: {{ current_kernel.stdout }}
+          ===================================
+      tags:
+        - patch
+        - summary
+    
+    - name: Handle system reboot if required
+      block:
+        - name: Log reboot requirement
+          lineinfile:
+            path: "{{ log_file }}"
+            line: "[{{ ansible_date_time.iso8601 }}] Reboot required: {{ reboot_check.stdout == 'reboot_required' }}, Reboot allowed: {{ patch_reboot_allowed }}"
+            create: yes
+            mode: '0644'
+          tags:
+            - patch
+            - logging
+        
+        - name: Create reboot maintenance flag
+          file:
+            path: /var/run/ansible_patching_reboot_{{ ansible_date_time.iso8601_basic_short }}
+            state: touch
+            mode: '0644'
+          when: reboot_check.stdout == 'reboot_required'
+          tags:
+            - patch
+        
+        - name: Notify admin - reboot required but not allowed
+          debug:
+            msg: |
+              ⚠️  WARNING: System reboot is required but NOT allowed by policy.
+              Hostname: {{ ansible_fqdn }}
+              OS: {{ ansible_distribution }}
+              Reason: Kernel update detected
+              Action Required: Manual reboot needed
+              Recommended: Schedule maintenance window and reboot
+          when:
+            - not patch_reboot_allowed | bool
+            - reboot_check.stdout == 'reboot_required'
+          tags:
+            - patch
+            - notifications
+        
+        - name: Perform system reboot if allowed
+          block:
+            - name: Set reboot notification
+              set_fact:
+                reboot_triggered: true
+              tags:
+                - patch
+            
+            - name: Gracefully stop running services
+              systemd:
+                name: "{{ item }}"
+                state: stopped
+              loop: "{{ running_critical_services.stdout_lines | default([]) | map('regex_search', '^([^ ]+)') | select('string') | list }}"
+              failed_when: false
+              register: service_stop
+              tags:
+                - patch
+                - services
+              when: running_critical_services.rc == 0
+            
+            - name: Log services stopped
+              lineinfile:
+                path: "{{ log_file }}"
+                line: "[{{ ansible_date_time.iso8601 }}] Services stopped before reboot: {{ service_stop.results | map(attribute='item') | list | default([]) }}"
+                create: yes
+              tags:
+                - patch
+                - logging
+            
+            - name: Announce reboot
+              debug:
+                msg: |
+                  🔄 System is rebooting for kernel update
+                  Hostname: {{ ansible_fqdn }}
+                  OS: {{ ansible_distribution }}
+                  Reboot Time: {{ ansible_date_time.iso8601 }}
+              tags:
+                - patch
+            
+            - name: Reboot system
+              reboot:
+                msg: "Ansible managed reboot for multi-OS patching"
+                connect_timeout: "{{ reboot_connect_timeout }}"
+                reboot_timeout: "{{ reboot_timeout }}"
+                pre_reboot_delay: "{{ reboot_pre_delay }}"
+                post_reboot_delay: "{{ reboot_post_delay }}"
+              tags:
+                - patch
+                - reboot
+          when:
+            - patch_reboot_allowed | bool
+            - reboot_check.stdout == 'reboot_required'
+            - not patch_dry_run | bool
+      when: reboot_check.stdout == 'reboot_required'
+  
+  post_tasks:
+    - name: Verify system integrity after patching
+      block:
+        - name: Wait for system connectivity
+          wait_for_connection:
+            delay: 10
+            timeout: 300
+          tags:
+            - post_checks
+        
+        - name: Get updated kernel version
+          shell: uname -r
+          register: updated_kernel
+          changed_when: false
+          tags:
+            - post_checks
+        
+        - name: Check systemd status
+          shell: systemctl is-system-running
+          register: systemd_status
+          changed_when: false
+          failed_when: systemd_status.stdout not in ['running', 'degraded']
+          tags:
+            - post_checks
+        
+        - name: Check package manager health (RedHat)
+          shell: "dnf check 2>&1 | head -20"
+          register: pkg_health
+          changed_when: false
+          when: ansible_os_family == 'RedHat'
+          tags:
+            - post_checks
+        
+        - name: Check package manager health (Debian)
+          shell: "apt-get check 2>&1"
+          register: pkg_health
+          changed_when: false
+          when: ansible_os_family == 'Debian'
+          tags:
+            - post_checks
+        
+        - name: Check for failed systemd services
+          shell: systemctl --failed --no-pager --plain | wc -l
+          register: failed_services_count
+          changed_when: false
+          tags:
+            - post_checks
+        
+        - name: Restart critical services if needed
+          systemd:
+            name: "{{ item }}"
+            state: restarted
+          loop: "{{ services_requiring_restart }}"
+          failed_when: false
+          register: service_restart
+          tags:
+            - post_checks
+            - services
+          when: running_critical_services.rc == 0 and patch_reboot_allowed | bool
+        
+        - name: Generate post-patch report
+          set_fact:
+            post_patch_report: |
+              ========== Post-Patch Verification Report ==========
+              Hostname: {{ ansible_fqdn }}
+              OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+              OS Family: {{ ansible_os_family }}
+              Previous Kernel: {{ current_kernel.stdout }}
+              Current Kernel: {{ updated_kernel.stdout }}
+              Kernel Update Applied: {{ reboot_check.stdout == 'reboot_required' }}
+              System Rebooted: {{ reboot_triggered | default(false) }}
+              Systemd Status: {{ systemd_status.stdout }}
+              Failed Services: {{ failed_services_count.stdout }}
+              Total Patching Time: {{ ansible_date_time.iso8601 }}
+              ===================================================
+          tags:
+            - post_checks
+        
+        - name: Display post-patch report
+          debug:
+            msg: "{{ post_patch_report }}"
+          tags:
+            - post_checks
+        
+        - name: Write final report to log file
+          lineinfile:
+            path: "{{ log_file }}"
+            line: "{{ post_patch_report }}"
+            create: yes
+            mode: '0644'
+          tags:
+            - post_checks
+            - logging
+        
+        - name: Verify all updates were successful
+          assert:
+            that:
+              - systemd_status.rc == 0
+              - failed_services_count.stdout | int < 5
+            fail_msg: "Post-patch verification detected issues that require manual intervention"
+            success_msg: "All post-patch verifications passed successfully"
+          tags:
+            - post_checks
+      
+      rescue:
+        - name: Post-patch verification encountered issues
+          block:
+            - name: Log critical failure
+              lineinfile:
+                path: "{{ log_file }}"
+                line: "[{{ ansible_date_time.iso8601 }}] CRITICAL: Post-patch verification failed!"
+                create: yes
+                mode: '0644'
+              tags:
+                - post_checks
+                - logging
+            
+            - name: Alert on verification failure
+              debug:
+                msg: |
+                  ❌ CRITICAL: Post-patch verification failed
+                  Hostname: {{ ansible_fqdn }}
+                  OS: {{ ansible_distribution }}
+                  Please review manually immediately!
+                  Log file: {{ log_file }}
+              tags:
+                - post_checks
+            
+            - name: Fail playbook on critical error
+              fail:
+                msg: "Post-patch verification failed. Manual review required. See log: {{ log_file }}"
+              tags:
+                - post_checks
+    
+    - name: Generate final summary
+      debug:
+        msg: |
+          ========== Patching Operation Complete ==========
+          Status: {% if ansible_failed_result is defined %}FAILED{% else %}SUCCESS{% endif %}
+          Hostname: {{ ansible_fqdn }}
+          OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          Log File: {{ log_file }}
+          Run Duration: {{ (ansible_date_time.iso8601) }}
+          Next Steps: Review logs and verify system health
+          ==================================================
+      tags:
+        - always

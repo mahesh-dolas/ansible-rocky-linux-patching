@@ -1,0 +1,203 @@
+---
+- name: Rocky Linux System Patching
+  hosts: rocky_servers
+  become: yes
+  gather_facts: yes
+  
+  vars:
+    # Patching configuration
+    patch_reboot_allowed: false  # Change to true to allow reboots
+    patch_security_only: true   # true for security patches only, false for all updates
+    package_manager: dnf        # Rocky Linux uses dnf (or yum)
+    
+  handlers:
+    - name: Reboot system
+      reboot:
+        msg: "System rebooting due to kernel updates"
+        connect_timeout: 5
+        reboot_timeout: 600
+        pre_reboot_delay: 0
+        post_reboot_delay: 30
+      listen: "system reboot"
+    
+    - name: Wait for system to be ready
+      wait_for_connection:
+        delay: 30
+        timeout: 300
+      listen: "system reboot"
+
+  pre_tasks:
+    - name: Gather package facts
+      package_facts:
+        manager: auto
+      tags:
+        - pre_checks
+        - patch
+    
+    - name: Display system information
+      debug:
+        msg: |
+          System: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          Kernel: {{ ansible_kernel }}
+          Total Packages: {{ ansible_facts.packages | length }}
+      tags:
+        - pre_checks
+        - patch
+    
+    - name: Create backup of dnf configuration
+      copy:
+        src: /etc/dnf/dnf.conf
+        dest: /etc/dnf/dnf.conf.backup
+        backup: yes
+      tags:
+        - pre_checks
+        - patch
+    
+    - name: Check for running services that may need restart
+      shell: |
+        systemctl list-units --state=running --type=service | grep -E 'nginx|httpd|mysql|postgresql|mariadb' || true
+      register: running_services
+      changed_when: false
+      tags:
+        - pre_checks
+        - patch
+    
+    - name: Display running services
+      debug:
+        msg: "Running services:\n{{ running_services.stdout }}"
+      when: running_services.stdout | length > 0
+      tags:
+        - pre_checks
+        - patch
+
+  tasks:
+    - name: Update package manager cache
+      dnf:
+        name: "*"
+        state: latest
+        update_cache: yes
+        skip_broken: yes
+      register: dnf_update_result
+      tags:
+        - patch
+      when: package_manager == 'dnf'
+    
+    - name: Apply security updates only
+      dnf:
+        name: "*"
+        state: latest
+        security: yes
+        update_cache: yes
+        skip_broken: yes
+      register: security_update_result
+      tags:
+        - patch
+      when:
+        - package_manager == 'dnf'
+        - patch_security_only | bool
+    
+    - name: Apply all available updates
+      dnf:
+        name: "*"
+        state: latest
+        update_cache: yes
+        skip_broken: yes
+      register: full_update_result
+      tags:
+        - patch
+      when:
+        - package_manager == 'dnf'
+        - not patch_security_only | bool
+    
+    - name: Check if reboot is required
+      shell: if [ $(rpm -q kernel | wc -l) -gt 1 ]; then echo 'reboot_required'; fi
+      register: reboot_check
+      changed_when: false
+      tags:
+        - patch
+    
+    - name: Display update summary
+      debug:
+        msg: |
+          Update Results:
+          - Total packages updated/changed: {{ dnf_update_result.changed | default(security_update_result.changed | default(full_update_result.changed)) }}
+          - Reboot required: {{ 'Yes' if reboot_check.stdout == 'reboot_required' else 'No' }}
+      tags:
+        - patch
+    
+    - name: Handle system reboot if required and allowed
+      block:
+        - name: Create maintenance flag
+          file:
+            path: /var/run/ansible_patching_reboot
+            state: touch
+          tags:
+            - patch
+        
+        - name: Notify admin about pending reboot
+          debug:
+            msg: "System requires reboot. Reboot is {{ 'ALLOWED' if patch_reboot_allowed else 'NOT ALLOWED' }}"
+          tags:
+            - patch
+        
+        - name: Perform system reboot
+          notify: "system reboot"
+          set_fact:
+            reboot_triggered: true
+          when: patch_reboot_allowed | bool and reboot_check.stdout == 'reboot_required'
+          tags:
+            - patch
+        
+        - name: Reboot required but not allowed
+          fail:
+            msg: "System reboot is required but not allowed by policy. Manual reboot needed."
+          when:
+            - not patch_reboot_allowed | bool
+            - reboot_check.stdout == 'reboot_required'
+          tags:
+            - patch
+            - reboot_required
+      when: reboot_check.stdout == 'reboot_required'
+
+  post_tasks:
+    - name: Verify system integrity after patching
+      block:
+        - name: Check systemd status
+          shell: systemctl is-system-running
+          register: systemd_status
+          changed_when: false
+          tags:
+            - post_checks
+        
+        - name: Display systemd status
+          debug:
+            msg: "Systemd Status: {{ systemd_status.stdout }}"
+          tags:
+            - post_checks
+        
+        - name: Check package manager health
+          dnf:
+            name: dnf
+            state: latest
+          register: dnf_health
+          tags:
+            - post_checks
+        
+        - name: Display final status
+          debug:
+            msg: |
+              ========== Patching Complete ==========
+              Hostname: {{ ansible_fqdn }}
+              OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+              Systemd Status: {{ systemd_status.stdout }}
+              Last update: {{ ansible_date_time.iso8601 }}
+              =======================================
+          tags:
+            - post_checks
+
+      rescue:
+        - name: Post-patch verification failed
+          debug:
+            msg: "Warning: Post-patch verification encountered issues. Please review manually."
+          tags:
+            - post_checks

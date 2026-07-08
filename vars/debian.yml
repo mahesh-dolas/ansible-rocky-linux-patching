@@ -1,0 +1,35 @@
+---
+# Debian family (Debian, Ubuntu) specific variables
+
+package_manager: apt
+pkg_mgr_update_cache: apt-get update
+
+# Debian repositories configuration
+debian_repositories:
+  - name: main
+    description: "Main Repository"
+  - name: universe
+    description: "Universe Repository"
+    when_distro: ubuntu
+  - name: restricted
+    description: "Restricted Repository"
+    when_distro: ubuntu
+  - name: multiverse
+    description: "Multiverse Repository"
+    when_distro: ubuntu
+
+# Debian specific package manager options
+debian_apt_options:
+  unattended_upgrades: yes
+  autoclean: yes
+
+# Service restart configuration for Debian
+debian_services:
+  - nginx
+  - apache2
+  - mysql
+  - mariadb
+  - postgresql
+  - redis-server
+  - elasticsearch
+  - rabbitmq-server

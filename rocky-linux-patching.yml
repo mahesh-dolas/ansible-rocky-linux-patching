@@ -3,19 +3,19 @@
   hosts: rocky_servers
   become: yes
   gather_facts: yes
-  
+
   # Execution strategy with forks and timeout
   strategy: linear
   serial: "{{ ansible_serial | default(1) }}"
   max_fail_percentage: 0
-  
+
   vars:
     # Patching configuration
     patch_reboot_allowed: "{{ reboot_allowed | default(false) }}"
     patch_security_only: "{{ security_only | default(true) }}"
     patch_dry_run: "{{ dry_run | default(false) }}"
     package_manager: dnf
-    
+
     # Rocky Linux public mirror URLs
     rocky_mirror_urls:
       baseos: "https://mirror.rockylinux.org/rocky/{{ ansible_distribution_version }}/BaseOS/{{ ansible_machine }}/os"
@@ -23,18 +23,18 @@
       extras: "https://mirror.rockylinux.org/rocky/{{ ansible_distribution_version }}/extras/{{ ansible_machine }}/os"
       crb: "https://mirror.rockylinux.org/rocky/{{ ansible_distribution_version }}/CRB/{{ ansible_machine }}/os"
       devel: "https://mirror.rockylinux.org/rocky/{{ ansible_distribution_version }}/devel/{{ ansible_machine }}/os"
-    
+
     # Alternative mirrors (for redundancy)
     rocky_alt_mirrors:
       - "https://yum.rockylinux.org/rocky"
       - "https://dl.rockylinux.org/rocky"
-    
+
     # Timeout and delay configurations
     reboot_connect_timeout: 30
     reboot_timeout: 900
     reboot_pre_delay: 60
     reboot_post_delay: 60
-    
+
     # Service-specific restart policies
     services_requiring_restart:
       - nginx
@@ -45,11 +45,11 @@
       - redis
       - elasticsearch
       - rabbitmq-server
-    
+
     # Logging configuration
     log_dir: "/var/log/ansible-patching"
     log_file: "{{ log_dir }}/patching-{{ ansible_date_time.iso8601_basic_short }}.log"
-    
+
   pre_tasks:
     - name: Validate required variables
       assert:
@@ -60,7 +60,7 @@
         fail_msg: "This playbook requires Rocky Linux 8.0 or higher"
       tags:
         - always
-    
+
     - name: Create logging directory
       file:
         path: "{{ log_dir }}"
@@ -68,7 +68,7 @@
         mode: '0755'
       tags:
         - pre_checks
-    
+
     - name: Configure Rocky Linux BaseOS repository with public mirror
       yum_repository:
         name: baseos
@@ -81,7 +81,7 @@
       tags:
         - pre_checks
         - repo_config
-    
+
     - name: Configure Rocky Linux AppStream repository with public mirror
       yum_repository:
         name: appstream
@@ -94,7 +94,7 @@
       tags:
         - pre_checks
         - repo_config
-    
+
     - name: Configure Rocky Linux Extras repository with public mirror
       yum_repository:
         name: extras
@@ -107,7 +107,7 @@
       tags:
         - pre_checks
         - repo_config
-    
+
     - name: Configure Rocky Linux CRB repository with public mirror
       yum_repository:
         name: crb
@@ -121,7 +121,7 @@
         - pre_checks
         - repo_config
       when: ansible_distribution_version is version('9', '>=')
-    
+
     - name: Gather extended package facts
       package_facts:
         manager: auto
@@ -129,21 +129,21 @@
       tags:
         - pre_checks
         - patch
-    
+
     - name: Get current kernel version
       shell: uname -r
       register: current_kernel
       changed_when: false
       tags:
         - pre_checks
-    
+
     - name: Get available kernel updates
       shell: "dnf check-update kernel 2>/dev/null | grep -E '^kernel' | wc -l || echo 0"
       register: kernel_updates_available
       changed_when: false
       tags:
         - pre_checks
-    
+
     - name: Display pre-patch system information
       debug:
         msg: |
@@ -160,7 +160,7 @@
       tags:
         - pre_checks
         - patch
-    
+
     - name: Create backup directory
       file:
         path: "/etc/ansible-backups/{{ ansible_date_time.iso8601_basic_short }}"
@@ -168,7 +168,7 @@
         mode: '0755'
       tags:
         - pre_checks
-    
+
     - name: Backup critical configuration files
       copy:
         src: "{{ item.src }}"
@@ -182,7 +182,7 @@
       tags:
         - pre_checks
         - backup
-    
+
     - name: Check for running critical services
       systemd:
         name: "{{ item }}"
@@ -193,15 +193,16 @@
       changed_when: false
       tags:
         - pre_checks
-    
+
     - name: Get list of running services
-      shell: systemctl list-units --state=running --type=service --no-pager | grep -E '{{ services_requiring_restart | join("|") }}'
+      shell: |
+        systemctl list-units --state=running --type=service --no-pager | grep -E '{{ services_requiring_restart | join("|") }}'
       register: running_critical_services
       changed_when: false
       failed_when: false
       tags:
         - pre_checks
-    
+
     - name: Display running critical services
       debug:
         msg: |
@@ -209,7 +210,7 @@
           {{ running_critical_services.stdout | default('None') }}
       tags:
         - pre_checks
-    
+
     - name: Check system load and memory
       shell: |
         echo "Load Average: $(uptime | awk -F'load average:' '{ print $2 }')"
@@ -219,7 +220,7 @@
       changed_when: false
       tags:
         - pre_checks
-    
+
     - name: Display system resources
       debug:
         msg: |
@@ -227,14 +228,14 @@
           {{ system_resources.stdout }}
       tags:
         - pre_checks
-    
+
     - name: Verify DNF repository connectivity
       shell: dnf repolist --enabled 2>&1 | head -20
       register: repo_status
       changed_when: false
       tags:
         - pre_checks
-    
+
     - name: Check DNF cache status
       shell: dnf makecache 2>&1
       register: dnf_cache
@@ -243,7 +244,7 @@
       retries: 3
       delay: 10
       until: dnf_cache.rc == 0
-  
+
   tasks:
     - name: Update DNF package manager cache
       dnf:
@@ -260,7 +261,7 @@
       retries: 3
       delay: 15
       until: dnf_update_result.rc == 0
-    
+
     - name: Apply security updates only (dry-run mode)
       dnf:
         name: "*"
@@ -276,7 +277,7 @@
       when:
         - patch_security_only | bool
         - patch_dry_run | bool
-    
+
     - name: Apply security updates only (actual)
       dnf:
         name: "*"
@@ -294,7 +295,7 @@
       retries: 2
       delay: 20
       until: security_update_result.rc == 0
-    
+
     - name: Apply all available updates (dry-run mode)
       dnf:
         name: "*"
@@ -309,7 +310,7 @@
       when:
         - not patch_security_only | bool
         - patch_dry_run | bool
-    
+
     - name: Apply all available updates (actual)
       dnf:
         name: "*"
@@ -326,14 +327,14 @@
       retries: 2
       delay: 20
       until: full_update_result.rc == 0
-    
+
     - name: Generate update summary
       set_fact:
         update_summary: "{{ security_update_result if patch_security_only else full_update_result }}"
         updates_applied: "{{ (security_update_result.changed if patch_security_only else full_update_result.changed) | default(false) }}"
       tags:
         - patch
-    
+
     - name: Check if kernel update requires reboot
       shell: |
         current_kernel=$(uname -r)
@@ -348,7 +349,7 @@
       tags:
         - patch
         - reboot_check
-    
+
     - name: Display detailed update summary
       debug:
         msg: |
@@ -366,28 +367,28 @@
       tags:
         - patch
         - summary
-    
+
     - name: Handle system reboot if required
       block:
         - name: Log reboot requirement
           lineinfile:
             path: "{{ log_file }}"
-            line: "[{{ ansible_date_time.iso8601 }}] Reboot required: {{ reboot_check.stdout == 'reboot_required' }}, Reboot allowed: {{ patch_reboot_allowed }}"
+            line: "[{{ ansible_date_time.iso8601 }}] Reboot: {{ reboot_check.stdout == 'reboot_required' }}, Allowed: {{ patch_reboot_allowed }}"
             create: yes
             mode: '0644'
           tags:
             - patch
             - logging
-        
+
         - name: Create reboot maintenance flag
           file:
-            path: /var/run/ansible_patching_reboot_{{ ansible_date_time.iso8601_basic_short }}
+            path: "/var/run/ansible_patching_reboot_{{ ansible_date_time.iso8601_basic_short }}"
             state: touch
             mode: '0644'
           when: reboot_check.stdout == 'reboot_required'
           tags:
             - patch
-        
+
         - name: Notify admin - reboot required but not allowed
           debug:
             msg: |
@@ -402,7 +403,7 @@
           tags:
             - patch
             - notifications
-        
+
         - name: Perform system reboot if allowed
           block:
             - name: Set reboot notification
@@ -410,7 +411,7 @@
                 reboot_triggered: true
               tags:
                 - patch
-            
+
             - name: Gracefully stop running services
               systemd:
                 name: "{{ item }}"
@@ -422,7 +423,7 @@
                 - patch
                 - services
               when: running_critical_services.rc == 0
-            
+
             - name: Log services stopped
               lineinfile:
                 path: "{{ log_file }}"
@@ -431,7 +432,7 @@
               tags:
                 - patch
                 - logging
-            
+
             - name: Announce reboot
               debug:
                 msg: |
@@ -440,7 +441,7 @@
                   Reboot Time: {{ ansible_date_time.iso8601 }}
               tags:
                 - patch
-            
+
             - name: Reboot system
               reboot:
                 msg: "Ansible managed reboot for Rocky Linux patching"
@@ -466,14 +467,14 @@
             timeout: 300
           tags:
             - post_checks
-        
+
         - name: Get updated kernel version
           shell: uname -r
           register: updated_kernel
           changed_when: false
           tags:
             - post_checks
-        
+
         - name: Check systemd status
           shell: systemctl is-system-running
           register: systemd_status
@@ -481,21 +482,21 @@
           failed_when: systemd_status.stdout not in ['running', 'degraded']
           tags:
             - post_checks
-        
+
         - name: Verify DNF database integrity
           shell: "dnf check 2>&1 | head -20"
           register: dnf_check
           changed_when: false
           tags:
             - post_checks
-        
+
         - name: Check for failed systemd services
           shell: systemctl --failed --no-pager --plain | wc -l
           register: failed_services_count
           changed_when: false
           tags:
             - post_checks
-        
+
         - name: Restart critical services if needed
           systemd:
             name: "{{ item }}"
@@ -507,7 +508,7 @@
             - post_checks
             - services
           when: running_critical_services.rc == 0 and patch_reboot_allowed | bool
-        
+
         - name: Generate post-patch report
           set_fact:
             post_patch_report: |
@@ -524,13 +525,13 @@
               ===================================================
           tags:
             - post_checks
-        
+
         - name: Display post-patch report
           debug:
             msg: "{{ post_patch_report }}"
           tags:
             - post_checks
-        
+
         - name: Write final report to log file
           lineinfile:
             path: "{{ log_file }}"
@@ -540,13 +541,13 @@
           tags:
             - post_checks
             - logging
-        
+
         - name: Verify all updates were successful
           assert:
             that:
               - systemd_status.rc == 0
               - failed_services_count.stdout | int < 5
-            fail_msg: "Post-patch verification detected issues that require manual intervention"
+            fail_msg: "Post-patch verification detected issues requiring manual intervention"
             success_msg: "All post-patch verifications passed successfully"
           tags:
             - post_checks
@@ -563,7 +564,7 @@
               tags:
                 - post_checks
                 - logging
-            
+
             - name: Alert on verification failure
               debug:
                 msg: |
@@ -573,13 +574,13 @@
                   Log file: {{ log_file }}
               tags:
                 - post_checks
-            
+
             - name: Fail playbook on critical error
               fail:
-                msg: "Post-patch verification failed. Manual review required. See log: {{ log_file }}"
+                msg: "Post-patch verification failed. See log: {{ log_file }}"
               tags:
                 - post_checks
-    
+
     - name: Generate final summary
       debug:
         msg: |

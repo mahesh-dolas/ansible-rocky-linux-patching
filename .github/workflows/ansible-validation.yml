@@ -1,0 +1,140 @@
+name: Ansible Playbook Validation & Syntax Check
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - '**.yml'
+      - '**.yaml'
+      - '.github/workflows/**'
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    name: Validate Ansible Playbooks
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ansible yamllint ansible-lint pyyaml
+      
+      - name: Lint YAML files
+        run: |
+          echo "🔍 Linting YAML files..."
+          yamllint -d "{extends: relaxed, rules: {line-length: {max: 120}}}" *.yml *.yaml
+      
+      - name: Validate Ansible syntax
+        run: |
+          echo "🔍 Validating Ansible playbook syntax..."
+          ansible-playbook --syntax-check rocky-linux-patching.yml
+      
+      - name: Run Ansible Lint
+        run: |
+          echo "🔍 Running Ansible Lint..."
+          ansible-lint rocky-linux-patching.yml || true
+      
+      - name: Check playbook structure
+        run: |
+          echo "🔍 Checking playbook structure..."
+          python << 'EOF'
+          import yaml
+          with open('rocky-linux-patching.yml', 'r') as f:
+              playbook = yaml.safe_load(f)
+              if isinstance(playbook, list) and len(playbook) > 0:
+                  play = playbook[0]
+                  print('✅ Playbook structure valid')
+                  print(f'   - Name: {play.get("name", "N/A")}')
+                  print(f'   - Hosts: {play.get("hosts", "N/A")}')
+                  print(f'   - Pre-tasks: {len(play.get("pre_tasks", []))}')
+                  print(f'   - Tasks: {len(play.get("tasks", []))}')
+                  print(f'   - Post-tasks: {len(play.get("post_tasks", []))}')
+              else:
+                  print('❌ Invalid playbook structure')
+                  exit(1)
+          EOF
+
+  test-dry-run:
+    runs-on: ubuntu-latest
+    name: Test Playbook Dry Run
+    needs: validate
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      
+      - name: Install Ansible
+        run: |
+          python -m pip install --upgrade pip
+          pip install ansible
+      
+      - name: Create test inventory
+        run: |
+          mkdir -p tests
+          cat > tests/inventory.ini << 'EOF'
+          [rocky_servers]
+          localhost ansible_connection=local
+          
+          [rocky_servers:vars]
+          ansible_python_interpreter=/usr/bin/python3
+          EOF
+      
+      - name: Run playbook in check mode
+        run: |
+          echo "🔍 Running playbook in check mode..."
+          ansible-playbook rocky-linux-patching.yml \
+            -i tests/inventory.ini \
+            --check \
+            -e "patch_security_only=true" \
+            -e "patch_reboot_allowed=false" \
+            -v
+
+  documentation:
+    runs-on: ubuntu-latest
+    name: Check Documentation
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Verify README exists
+        run: |
+          if [ -f "README.md" ]; then
+            echo "✅ README.md found"
+            wc -l README.md
+          else
+            echo "❌ README.md not found"
+            exit 1
+          fi
+
+  results:
+    runs-on: ubuntu-latest
+    name: Test Results
+    needs: [validate, test-dry-run, documentation]
+    if: always()
+    
+    steps:
+      - name: Print Summary
+        run: |
+          echo "✅ Ansible Playbook Validation Complete"
+          echo ""
+          echo "Test Results:"
+          echo "  - YAML Validation: ${{ needs.validate.result }}"
+          echo "  - Dry-Run Test: ${{ needs.test-dry-run.result }}"
+          echo "  - Documentation: ${{ needs.documentation.result }}"
